@@ -94,10 +94,12 @@ static afc_error_t service_to_afc_error(service_error_t err)
 
 afc_error_t afc_client_new_with_service_client(service_client_t service_client, afc_client_t *client)
 {
-	if (!service_client)
+	if (!service_client || !client)
 		return AFC_E_INVALID_ARG;
 
 	afc_client_t client_loc = (afc_client_t) malloc(sizeof(struct afc_client_private));
+	if (!client_loc)
+		return AFC_E_NO_MEM;
 	client_loc->parent = service_client;
 	client_loc->free_parent = 0;
 
@@ -120,7 +122,7 @@ afc_error_t afc_client_new_with_service_client(service_client_t service_client, 
 
 afc_error_t afc_client_new(idevice_t device, lockdownd_service_descriptor_t service, afc_client_t * client)
 {
-	if (!device || !service || service->port == 0)
+	if (!device || !service || service->port == 0 || !client)
 		return AFC_E_INVALID_ARG;
 
 	service_client_t parent = NULL;
@@ -290,7 +292,7 @@ static afc_error_t afc_receive_data(afc_client_t client, char **bytes, uint32_t 
 	}
 
 	/* then, read the attached packet */
-	if (header.this_length < sizeof(AFCPacket)) {
+	if (header.this_length < sizeof(AFCPacket) || header.entire_length < sizeof(AFCPacket) || header.entire_length > UINT32_MAX || header.this_length > header.entire_length) {
 		debug_info("Invalid AFCPacket header received!");
 		return AFC_E_OP_HEADER_INVALID;
 	}
@@ -309,12 +311,17 @@ static afc_error_t afc_receive_data(afc_client_t client, char **bytes, uint32_t 
 	this_len = (uint32_t)header.this_length - sizeof(AFCPacket);
 
 	buf = (char*)malloc(entire_len);
+	if (!buf) {
+		debug_info("Failed to allocate %u bytes for packet buffer", entire_len);
+		return AFC_E_NO_MEM;
+	}
 	if (this_len > 0) {
 		recv_len = 0;
 		err = service_to_afc_error(service_receive(client->parent, buf, this_len, &recv_len));
 		if (err != AFC_E_SUCCESS) {
 			free(buf);
 			debug_info("Failed to receive data: %s (%d)", afc_strerror(err), err);
+			return err;
 		}
 		if (recv_len <= 0) {
 			free(buf);
@@ -497,12 +504,13 @@ static plist_t *make_dictionary(char *tokens, size_t length)
 static int _afc_check_packet_buffer(afc_client_t client, uint32_t data_len)
 {
 	if (data_len > client->packet_extra) {
-		client->packet_extra = (data_len & ~8) + 8;
-		AFCPacket* newpkt = (AFCPacket*)realloc(client->afc_packet, sizeof(AFCPacket) + client->packet_extra);
+		uint32_t packet_extra = (data_len & ~8) + 8;
+		AFCPacket* newpkt = (AFCPacket*)realloc(client->afc_packet, sizeof(AFCPacket) + packet_extra);
 		if (!newpkt) {
 			return -1;
 		}
 		client->afc_packet = newpkt;
+		client->packet_extra = packet_extra;
 	}
 	return 0;
 }
@@ -532,7 +540,7 @@ afc_error_t afc_read_directory(afc_client_t client, const char *path, char ***di
 	ret = afc_dispatch_packet(client, AFC_OP_READ_DIR, data_len, NULL, 0, &bytes);
 	if (ret != AFC_E_SUCCESS) {
 		afc_unlock(client);
-		return AFC_E_NOT_ENOUGH_DATA;
+		return ret;
 	}
 	/* Receive the data */
 	ret = afc_receive_data(client, &data, &bytes);
@@ -568,7 +576,7 @@ afc_error_t afc_get_device_info(afc_client_t client, char ***device_information)
 	ret = afc_dispatch_packet(client, AFC_OP_GET_DEVINFO, 0, NULL, 0, &bytes);
 	if (ret != AFC_E_SUCCESS) {
 		afc_unlock(client);
-		return AFC_E_NOT_ENOUGH_DATA;
+		return ret;
 	}
 	/* Receive the data */
 	ret = afc_receive_data(client, &data, &bytes);
@@ -605,7 +613,7 @@ afc_error_t afc_get_device_info_plist(afc_client_t client, plist_t *device_infor
 	ret = afc_dispatch_packet(client, AFC_OP_GET_DEVINFO, 0, NULL, 0, &bytes);
 	if (ret != AFC_E_SUCCESS) {
 		afc_unlock(client);
-		return AFC_E_NOT_ENOUGH_DATA;
+		return ret;
 	}
 	/* Receive the data */
 	ret = afc_receive_data(client, &data, &bytes);
@@ -627,22 +635,28 @@ afc_error_t afc_get_device_info_plist(afc_client_t client, plist_t *device_infor
 afc_error_t afc_get_device_info_key(afc_client_t client, const char *key, char **value)
 {
 	afc_error_t ret = AFC_E_INTERNAL_ERROR;
-	char **kvps, **ptr;
+	char **kvps = NULL, **ptr;
 
-	*value = NULL;
-	if (key == NULL)
+	if (!key || !value)
 		return AFC_E_INVALID_ARG;
+	*value = NULL;
 
 	ret = afc_get_device_info(client, &kvps);
 	if (ret != AFC_E_SUCCESS)
 		return ret;
+	if (!kvps)
+		return AFC_E_NOT_ENOUGH_DATA;
 
-	for (ptr = kvps; *ptr; ptr++) {
+	for (ptr = kvps; *ptr && *(ptr+1); ptr += 2) {
 		if (!strcmp(*ptr, key)) {
 			*value = strdup(*(ptr+1));
+			if (!*value)
+				ret = AFC_E_NO_MEM;
 			break;
 		}
 	}
+	if (*ptr && !*(ptr+1))
+		ret = AFC_E_NOT_ENOUGH_DATA;
 	for (ptr = kvps; *ptr; ptr++) {
 		free(*ptr);
 	}
@@ -673,7 +687,7 @@ afc_error_t afc_remove_path(afc_client_t client, const char *path)
 	ret = afc_dispatch_packet(client, AFC_OP_REMOVE_PATH, data_len, NULL, 0, &bytes);
 	if (ret != AFC_E_SUCCESS) {
 		afc_unlock(client);
-		return AFC_E_NOT_ENOUGH_DATA;
+		return ret;
 	}
 	/* Receive response */
 	ret = afc_receive_data(client, NULL, &bytes);
@@ -713,7 +727,7 @@ afc_error_t afc_rename_path(afc_client_t client, const char *from, const char *t
 	ret = afc_dispatch_packet(client, AFC_OP_RENAME_PATH, data_len, NULL, 0, &bytes);
 	if (ret != AFC_E_SUCCESS) {
 		afc_unlock(client);
-		return AFC_E_NOT_ENOUGH_DATA;
+		return ret;
 	}
 	/* Receive response */
 	ret = afc_receive_data(client, NULL, &bytes);
@@ -745,7 +759,7 @@ afc_error_t afc_make_directory(afc_client_t client, const char *path)
 	ret = afc_dispatch_packet(client, AFC_OP_MAKE_DIR, data_len, NULL, 0, &bytes);
 	if (ret != AFC_E_SUCCESS) {
 		afc_unlock(client);
-		return AFC_E_NOT_ENOUGH_DATA;
+		return ret;
 	}
 	/* Receive response */
 	ret = afc_receive_data(client, NULL, &bytes);
@@ -778,7 +792,7 @@ afc_error_t afc_get_file_info(afc_client_t client, const char *path, char ***fil
 	ret = afc_dispatch_packet(client, AFC_OP_GET_FILE_INFO, data_len, NULL, 0, &bytes);
 	if (ret != AFC_E_SUCCESS) {
 		afc_unlock(client);
-		return AFC_E_NOT_ENOUGH_DATA;
+		return ret;
 	}
 
 	/* Receive data */
@@ -816,7 +830,7 @@ afc_error_t afc_get_file_info_plist(afc_client_t client, const char *path, plist
 	ret = afc_dispatch_packet(client, AFC_OP_GET_FILE_INFO, data_len, NULL, 0, &bytes);
 	if (ret != AFC_E_SUCCESS) {
 		afc_unlock(client);
-		return AFC_E_NOT_ENOUGH_DATA;
+		return ret;
 	}
 
 	/* Receive data */
@@ -833,7 +847,7 @@ afc_error_t afc_get_file_info_plist(afc_client_t client, const char *path, plist
 
 afc_error_t afc_file_open(afc_client_t client, const char *filename, afc_file_mode_t file_mode, uint64_t *handle)
 {
-	if (!client || !client->parent || !client->afc_packet)
+	if (!client || !client->parent || !client->afc_packet || !filename || !handle)
 		return AFC_E_INVALID_ARG;
 
 	//uint64_t file_mode_loc = htole64(file_mode);
@@ -860,12 +874,12 @@ afc_error_t afc_file_open(afc_client_t client, const char *filename, afc_file_mo
 	if (ret != AFC_E_SUCCESS) {
 		debug_info("Didn't receive a response to the command");
 		afc_unlock(client);
-		return AFC_E_NOT_ENOUGH_DATA;
+		return ret;
 	}
 	/* Receive the data */
 	char* data = NULL;
 	ret = afc_receive_data(client, &data, &bytes);
-	if ((ret == AFC_E_SUCCESS) && (bytes > 0) && data) {
+	if ((ret == AFC_E_SUCCESS) && (bytes >= sizeof(uint64_t)) && data) {
 		afc_unlock(client);
 
 		/* Get the file handle */
@@ -880,21 +894,24 @@ afc_error_t afc_file_open(afc_client_t client, const char *filename, afc_file_mo
 
 	afc_unlock(client);
 
-	return ret;
+	return ret == AFC_E_SUCCESS ? AFC_E_NOT_ENOUGH_DATA : ret;
 }
 
 afc_error_t afc_file_read(afc_client_t client, uint64_t handle, char *data, uint32_t length, uint32_t *bytes_read)
 {
 	char *input = NULL;
-	uint32_t current_count = 0, bytes_loc = 0;
+	uint32_t bytes_loc = 0;
 	struct readinfo {
 		uint64_t handle;
 		uint64_t size;
 	};
 	afc_error_t ret = AFC_E_SUCCESS;
 
-	if (!client || !client->afc_packet || !client->parent || handle == 0)
+	if (!client || !client->afc_packet || !client->parent || handle == 0 || !bytes_read || (length && !data))
 		return AFC_E_INVALID_ARG;
+	*bytes_read = 0;
+	if (!length)
+		return AFC_E_SUCCESS;
 	debug_info("called for length %i", length);
 
 	//uint32_t data_len = 8 + 8;
@@ -908,45 +925,41 @@ afc_error_t afc_file_read(afc_client_t client, uint64_t handle, char *data, uint
 	ret = afc_dispatch_packet(client, AFC_OP_FILE_READ, sizeof(struct readinfo), NULL, 0, &bytes_loc);
 	if (ret != AFC_E_SUCCESS) {
 		afc_unlock(client);
-		return AFC_E_NOT_ENOUGH_DATA;
+		return ret;
 	}
 	/* Receive the data */
 	ret = afc_receive_data(client, &input, &bytes_loc);
 	debug_info("afc_receive_data returned error: %d", ret);
 	debug_info("bytes returned: %i", bytes_loc);
 	if (ret != AFC_E_SUCCESS) {
+		free(input);
 		afc_unlock(client);
 		return ret;
 	}
-	if (bytes_loc == 0) {
-		if (input)
-			free(input);
+	if (bytes_loc > length || (bytes_loc && !input)) {
+		free(input);
 		afc_unlock(client);
-		*bytes_read = current_count;
-		/* FIXME: check that's actually a success */
-		return ret;
+		return bytes_loc > length ? AFC_E_TOO_MUCH_DATA : AFC_E_NOT_ENOUGH_DATA;
 	}
 	if (input) {
 		debug_info("%d", bytes_loc);
-		memcpy(data + current_count, input, (bytes_loc > length) ? length : bytes_loc);
+		memcpy(data, input, bytes_loc);
 		free(input);
-		input = NULL;
-		current_count += (bytes_loc > length) ? length : bytes_loc;
 	}
 
 	afc_unlock(client);
-	*bytes_read = current_count;
+	*bytes_read = bytes_loc;
 	return ret;
 }
 
 afc_error_t afc_file_write(afc_client_t client, uint64_t handle, const char *data, uint32_t length, uint32_t *bytes_written)
 {
-	uint32_t current_count = 0;
 	uint32_t bytes_loc = 0;
 	afc_error_t ret = AFC_E_SUCCESS;
 
 	if (!client || !client->afc_packet || !client->parent || !bytes_written || (handle == 0))
 		return AFC_E_INVALID_ARG;
+	*bytes_written = 0;
 
 	uint32_t data_len = 8;
 
@@ -956,13 +969,9 @@ afc_error_t afc_file_write(afc_client_t client, uint64_t handle, const char *dat
 
 	*(uint64_t*)(AFC_PACKET_DATA_PTR) = handle;
 	ret = afc_dispatch_packet(client, AFC_OP_FILE_WRITE, data_len, data, length, &bytes_loc);
-
-	current_count += bytes_loc - (sizeof(AFCPacket) + 8);
-
 	if (ret != AFC_E_SUCCESS) {
 		afc_unlock(client);
-		*bytes_written = current_count;
-		return AFC_E_SUCCESS;
+		return ret;
 	}
 
 	ret = afc_receive_data(client, NULL, &bytes_loc);
@@ -970,7 +979,9 @@ afc_error_t afc_file_write(afc_client_t client, uint64_t handle, const char *dat
 	if (ret != AFC_E_SUCCESS) {
 		debug_info("Failed to receive reply (%d)", ret);
 	}
-	*bytes_written = current_count;
+	if (ret == AFC_E_SUCCESS) {
+		*bytes_written = length;
+	}
 	return ret;
 }
 
@@ -994,7 +1005,7 @@ afc_error_t afc_file_close(afc_client_t client, uint64_t handle)
 
 	if (ret != AFC_E_SUCCESS) {
 		afc_unlock(client);
-		return AFC_E_UNKNOWN_ERROR;
+		return ret;
 	}
 
 	/* Receive the response */
@@ -1029,7 +1040,7 @@ afc_error_t afc_file_lock(afc_client_t client, uint64_t handle, afc_lock_op_t op
 	if (ret != AFC_E_SUCCESS) {
 		afc_unlock(client);
 		debug_info("could not send lock command");
-		return AFC_E_UNKNOWN_ERROR;
+		return ret;
 	}
 	/* Receive the response */
 	ret = afc_receive_data(client, NULL, &bytes);
@@ -1063,7 +1074,7 @@ afc_error_t afc_file_seek(afc_client_t client, uint64_t handle, int64_t offset, 
 
 	if (ret != AFC_E_SUCCESS) {
 		afc_unlock(client);
-		return AFC_E_NOT_ENOUGH_DATA;
+		return ret;
 	}
 	/* Receive response */
 	ret = afc_receive_data(client, NULL, &bytes);
@@ -1079,7 +1090,7 @@ afc_error_t afc_file_tell(afc_client_t client, uint64_t handle, uint64_t *positi
 	uint32_t bytes = 0;
 	afc_error_t ret = AFC_E_UNKNOWN_ERROR;
 
-	if (!client || (handle == 0))
+	if (!client || (handle == 0) || !position)
 		return AFC_E_INVALID_ARG;
 
 	uint32_t data_len = 8;
@@ -1091,15 +1102,17 @@ afc_error_t afc_file_tell(afc_client_t client, uint64_t handle, uint64_t *positi
 	ret = afc_dispatch_packet(client, AFC_OP_FILE_TELL, data_len, NULL, 0, &bytes);
 	if (ret != AFC_E_SUCCESS) {
 		afc_unlock(client);
-		return AFC_E_NOT_ENOUGH_DATA;
+		return ret;
 	}
 
 	/* Receive the data */
 	ret = afc_receive_data(client, &buffer, &bytes);
-	if (bytes > 0 && buffer) {
+	if (ret == AFC_E_SUCCESS && bytes >= sizeof(uint64_t) && buffer) {
 		/* Get the position */
 		memcpy(position, buffer, sizeof(uint64_t));
 		*position = le64toh(*position);
+	} else if (ret == AFC_E_SUCCESS) {
+		ret = AFC_E_NOT_ENOUGH_DATA;
 	}
 	free(buffer);
 
@@ -1130,7 +1143,7 @@ afc_error_t afc_file_truncate(afc_client_t client, uint64_t handle, uint64_t new
 
 	if (ret != AFC_E_SUCCESS) {
 		afc_unlock(client);
-		return AFC_E_NOT_ENOUGH_DATA;
+		return ret;
 	}
 	/* Receive response */
 	ret = afc_receive_data(client, NULL, &bytes);
@@ -1163,7 +1176,7 @@ afc_error_t afc_truncate(afc_client_t client, const char *path, uint64_t newsize
 	ret = afc_dispatch_packet(client, AFC_OP_TRUNCATE, data_len, NULL, 0, &bytes);
 	if (ret != AFC_E_SUCCESS) {
 		afc_unlock(client);
-		return AFC_E_NOT_ENOUGH_DATA;
+		return ret;
 	}
 	/* Receive response */
 	ret = afc_receive_data(client, NULL, &bytes);
@@ -1204,7 +1217,7 @@ afc_error_t afc_make_link(afc_client_t client, afc_link_type_t linktype, const c
 	ret = afc_dispatch_packet(client, AFC_OP_MAKE_LINK, data_len, NULL, 0, &bytes);
 	if (ret != AFC_E_SUCCESS) {
 		afc_unlock(client);
-		return AFC_E_NOT_ENOUGH_DATA;
+		return ret;
 	}
 	/* Receive response */
 	ret = afc_receive_data(client, NULL, &bytes);
@@ -1237,7 +1250,7 @@ afc_error_t afc_set_file_time(afc_client_t client, const char *path, uint64_t mt
 	ret = afc_dispatch_packet(client, AFC_OP_SET_FILE_MOD_TIME, data_len, NULL, 0, &bytes);
 	if (ret != AFC_E_SUCCESS) {
 		afc_unlock(client);
-		return AFC_E_NOT_ENOUGH_DATA;
+		return ret;
 	}
 	/* Receive response */
 	ret = afc_receive_data(client, NULL, &bytes);
@@ -1269,7 +1282,7 @@ afc_error_t afc_remove_path_and_contents(afc_client_t client, const char *path)
 	ret = afc_dispatch_packet(client, AFC_OP_REMOVE_PATH_AND_CONTENTS, data_len, NULL, 0, &bytes);
 	if (ret != AFC_E_SUCCESS) {
 		afc_unlock(client);
-		return AFC_E_NOT_ENOUGH_DATA;
+		return ret;
 	}
 	/* Receive response */
 	ret = afc_receive_data(client, NULL, &bytes);
